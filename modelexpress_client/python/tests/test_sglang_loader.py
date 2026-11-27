@@ -95,6 +95,10 @@ def test_sglang_context_uses_tp_rank_for_matching_and_url_override():
     assert ctx.identity.pipeline_parallel_size == 1
     assert ctx.identity.expert_parallel_size == 1
     assert ctx.mx_client.server_url == "mx.example:9000"
+    # The P2P gates (RdmaStrategy.is_available, register_tensors,
+    # publish_metadata) consult ctx.mx_server_url, not the client's resolved
+    # address; a config URL that stops at the client silently disables P2P.
+    assert ctx.mx_server_url == "mx.example:9000"
 
 
 @pytest.fixture(params=["legacy", "runtime_context"])

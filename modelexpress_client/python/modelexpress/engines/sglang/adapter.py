@@ -532,6 +532,14 @@ def build_sglang_load_context(
         local_rank=adapter.get_local_rank(),
         device_id=adapter.get_device_id(),
         identity=adapter.build_identity(),
+        # The P2P gates (RdmaStrategy.is_available, register_tensors,
+        # publish_metadata) check ctx.mx_server_url / the env vars to decide
+        # whether a central coordinator is configured; the MxClient's own
+        # resolved address never reaches them. Without this field, a
+        # --modelexpress-config {"url": ...} URL drives only the gRPC channel,
+        # and P2P is silently disabled unless MX_SERVER_ADDRESS (or the
+        # deprecated MODEL_EXPRESS_URL) is also exported.
+        mx_server_url=server_url,
         mx_client=create_metadata_client(
             worker_rank=worker_rank,
             server_url=server_url,
