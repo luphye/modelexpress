@@ -28,6 +28,76 @@ def _resolve_accelerator_backend(
 # Bounds the int64 scratch per chunk to 8x this many bytes.
 _CHECKSUM_CHUNK_BYTES = 16 * 1024 * 1024
 
+# Triton fused-kernel state for safe_checksum: None = not yet validated,
+# True = validated and in use, False = disabled (unavailable, or failed the
+# first-call comparison against the eager digest).
+_fused_checksum_state: bool | None = None
+
+
+def _eager_checksum_flat(flat: torch.Tensor) -> int:
+    """Reference digest of a flat uint8 tensor.
+
+    This is the original per-16MB-chunk formulation, kept verbatim as the
+    bit-exact baseline the Triton kernel is validated against on its first
+    fused call (see _fused_checksum).
+    """
+    total = torch.zeros((), device=flat.device, dtype=torch.int64)
+    for start in range(0, flat.numel(), _CHECKSUM_CHUNK_BYTES):
+        chunk = flat[start:start + _CHECKSUM_CHUNK_BYTES]
+        idx = torch.arange(
+            start, start + chunk.numel(), device=flat.device, dtype=torch.int64
+        )
+        weights = (idx * 2654435761 + 1) & 0xFFFFFFFF
+        mixed = (chunk.to(torch.int64) * weights) & 0xFFFFFFFF
+        total = (total + mixed.sum()) & 0xFFFFFFFF
+    return int(total.item())
+
+
+def _fused_checksum(flat: torch.Tensor) -> str | None:
+    """Triton fused digest of a flat uint8 tensor; None when unavailable.
+
+    Unavailable means: CPU-resident tensor, triton missing or failing to
+    compile, or the fused path having been disabled by a failed validation.
+
+    On the first successful fused call the result is compared against
+    _eager_checksum_flat on the same bytes. A mismatch permanently disables
+    the fused path, so a bad kernel can never silently corrupt a digest; the
+    caller then computes the eager digest instead.
+    """
+    global _fused_checksum_state
+    if flat.numel() == 0:
+        return "00000000"
+    if not flat.is_cuda or _fused_checksum_state is False:
+        return None
+    try:
+        from .checksum_kernels import triton_checksum
+
+        digest = triton_checksum(flat.view(torch.int8))
+    except Exception as exc:
+        _fused_checksum_state = False
+        logger.info(
+            "Triton fused checksum raised (%s); using the eager formulation",
+            exc,
+        )
+        return None
+    if digest is None:
+        return None
+    if _fused_checksum_state is None:
+        if _eager_checksum_flat(flat) == digest:
+            _fused_checksum_state = True
+            logger.info(
+                "Triton fused checksum validated against the eager digest; "
+                "subsequent checksums use the fused kernel"
+            )
+        else:
+            _fused_checksum_state = False
+            logger.warning(
+                "Triton fused checksum digest mismatched the eager digest; "
+                "disabling the fused path for this process"
+            )
+            return None
+    return format(digest, "08x")
+
 
 def safe_checksum(tensor: torch.Tensor) -> str:
     """Compute a fast fingerprint of tensor contents, staying on GPU when possible.
@@ -35,25 +105,22 @@ def safe_checksum(tensor: torch.Tensor) -> str:
     Uses position-weighted mixing with Knuth's multiplicative constant so that
     permutations of the same bytes and compensating ±1 byte pairs produce
     different fingerprints — a plain byte sum collides on both.
+
+    CUDA tensors use a Triton fused kernel (bit-identical to the eager
+    formula, validated against it on the first call); CPU tensors and any
+    triton failure fall back to the eager formulation.
     """
     try:
         t = tensor.detach().contiguous()
         if t.dim() == 0:
             t = t.unsqueeze(0)
         flat = t.reshape(-1).view(torch.uint8)
-        total = torch.zeros((), device=flat.device, dtype=torch.int64)
-        for start in range(0, flat.numel(), _CHECKSUM_CHUNK_BYTES):
-            chunk = flat[start:start + _CHECKSUM_CHUNK_BYTES]
-            idx = torch.arange(
-                start, start + chunk.numel(), device=flat.device, dtype=torch.int64
-            )
-            weights = (idx * 2654435761 + 1) & 0xFFFFFFFF
-            mixed = (chunk.to(torch.int64) * weights) & 0xFFFFFFFF
-            total = (total + mixed.sum()) & 0xFFFFFFFF
-        return format(total.item(), "08x")
+        fused = _fused_checksum(flat)
+        if fused is not None:
+            return fused
+        return format(_eager_checksum_flat(flat), "08x")
     except Exception as e:
         return f"err:{e}"
-
 
 # Memoized digests for publish-after-verify reuse. Keyed by
 # (device, data_ptr, nbytes, dtype); invalidated whenever an RDMA write
