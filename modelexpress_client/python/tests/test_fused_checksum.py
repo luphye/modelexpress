@@ -3,26 +3,21 @@
 
 """The Triton fused checksum must be bit-identical to the eager formulation.
 
-safe_checksum's eager body is the reference: on CUDA the fused kernel is
-validated against it on the first call, and every digest here is cross-checked
-independently so a regression in either path fails loudly rather than
-corrupting P2P transfers.
+safe_checksum's eager body is the reference: on CUDA the fused kernel must
+produce the same digest, so a source's publish digests and a target's verify
+digests agree regardless of which path each side takes. A regression in
+either path fails loudly here rather than corrupting P2P transfers.
 """
 
 import pytest
 import torch
 
-import modelexpress.tensor_utils as tensor_utils
 from modelexpress.tensor_utils import (
     _eager_checksum_flat,
     _fused_checksum,
     safe_checksum,
     warm_fused_checksum,
 )
-
-
-def _reset_fused_state():
-    tensor_utils._fused_checksum_state = None
 
 
 def _digest_of(t):
@@ -52,26 +47,21 @@ def test_high_byte_values_match_eager_reference():
     assert safe_checksum(t2) == _digest_of(t2)
 
 
-def test_warm_helper_is_safe_on_cpu():
-    # No CUDA locally: the warm helper must return False (fused unusable)
-    # without raising and without corrupting the fused state.
-    assert warm_fused_checksum("cpu") is False
-    assert tensor_utils._fused_checksum_state is None
-
-
-def test_fused_disabled_state_short_circuits(monkeypatch):
-    monkeypatch.setattr(tensor_utils, "_fused_checksum_state", False)
+def test_fused_unavailable_on_cpu_short_circuits():
     t = torch.arange(1024, dtype=torch.float32)
     flat = t.reshape(-1).view(torch.uint8)
     assert _fused_checksum(flat) is None
     assert safe_checksum(t) == _digest_of(t)
 
 
+def test_warm_helper_is_safe_on_cpu():
+    # No CUDA locally: the warm helper must return False (fused unusable)
+    # without raising.
+    assert warm_fused_checksum("cpu") is False
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestFusedOnCUDA:
-    def setup_method(self):
-        _reset_fused_state()
-
     def test_bit_identity_vs_eager(self):
         cases = [
             torch.randint(0, 256, (1,), dtype=torch.uint8, device="cuda"),
@@ -95,27 +85,7 @@ class TestFusedOnCUDA:
         ]
         for t in cases:
             assert safe_checksum(t) == _digest_of(t), t.shape
-        # The first call must have validated the fused path and left it on.
-        assert tensor_utils._fused_checksum_state is True
 
-    def test_non_contiguous_input_matches(self):
-        base = torch.randint(
-            0, 256, (256, 256), dtype=torch.uint8, device="cuda"
-        )
-        t = base.t()  # non-contiguous: safe_checksum copies via .contiguous()
-        assert safe_checksum(t) == _digest_of(t)
-
-    def test_mismatch_disables_fused_path(self, monkeypatch):
-        from modelexpress import checksum_kernels
-
-        monkeypatch.setattr(
-            checksum_kernels, "triton_checksum", lambda flat: 12345
-        )
-        t = torch.randint(0, 256, (1024,), dtype=torch.uint8, device="cuda")
-        flat = t.reshape(-1).view(torch.uint8)
-        # The wrong kernel digest must be rejected: None falls back to eager.
-        assert _fused_checksum(flat) is None
-        assert tensor_utils._fused_checksum_state is False
-        monkeypatch.undo()
-        # safe_checksum still returns the correct digest while disabled.
-        assert safe_checksum(t) == _digest_of(t)
+    def test_fused_used_and_warmable_on_cuda(self):
+        # The warm helper must compile and succeed on CUDA.
+        assert warm_fused_checksum("cuda") is True

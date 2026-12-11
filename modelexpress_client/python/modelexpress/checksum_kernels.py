@@ -16,10 +16,9 @@ Both int64 products wrap modulo 2^64 exactly like the eager torch ops
 modulo-2^32 addition is order independent, so the atomic reduction
 yields the same digest regardless of scheduling.
 
-The caller (tensor_utils._fused_checksum) validates the first fused
-result against the eager digest on the same bytes and permanently
-disables the fused path on mismatch, so a broken kernel or compile can
-never silently corrupt a checksum.
+Bit-identity with the eager formulation is enforced by
+tests/test_fused_checksum.py; the caller falls back to the eager path
+whenever triton is unavailable or raises.
 """
 
 from __future__ import annotations

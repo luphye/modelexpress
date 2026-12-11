@@ -28,18 +28,14 @@ def _resolve_accelerator_backend(
 # Bounds the int64 scratch per chunk to 8x this many bytes.
 _CHECKSUM_CHUNK_BYTES = 16 * 1024 * 1024
 
-# Triton fused-kernel state for safe_checksum: None = not yet validated,
-# True = validated and in use, False = disabled (unavailable, or failed the
-# first-call comparison against the eager digest).
-_fused_checksum_state: bool | None = None
-
 
 def _eager_checksum_flat(flat: torch.Tensor) -> int:
     """Reference digest of a flat uint8 tensor.
 
-    This is the original per-16MB-chunk formulation, kept verbatim as the
-    bit-exact baseline the Triton kernel is validated against on its first
-    fused call (see _fused_checksum).
+    This is the original per-16MB-chunk formulation, kept as the bit-exact
+    baseline the Triton kernel is checked against by
+    tests/test_fused_checksum.py, and as the fallback path when triton
+    or CUDA is unavailable.
     """
     total = torch.zeros((), device=flat.device, dtype=torch.int64)
     for start in range(0, flat.numel(), _CHECKSUM_CHUNK_BYTES):
@@ -56,25 +52,21 @@ def _eager_checksum_flat(flat: torch.Tensor) -> int:
 def _fused_checksum(flat: torch.Tensor) -> str | None:
     """Triton fused digest of a flat uint8 tensor; None when unavailable.
 
-    Unavailable means: CPU-resident tensor, triton missing or failing to
-    compile, or the fused path having been disabled by a failed validation.
-
-    On the first successful fused call the result is compared against
-    _eager_checksum_flat on the same bytes. A mismatch permanently disables
-    the fused path, so a bad kernel can never silently corrupt a digest; the
-    caller then computes the eager digest instead.
+    Unavailable means a CPU-resident tensor, or triton missing / failing to
+    compile or launch. Bit-identity with the eager formulation is enforced
+    by tests/test_fused_checksum.py (both paths must produce the same
+    digest, so a source's publish digests and a target's verify digests
+    agree regardless of which path each side takes).
     """
-    global _fused_checksum_state
     if flat.numel() == 0:
         return "00000000"
-    if not flat.is_cuda or _fused_checksum_state is False:
+    if not flat.is_cuda:
         return None
     try:
         from .checksum_kernels import triton_checksum
 
         digest = triton_checksum(flat.view(torch.int8))
     except Exception as exc:
-        _fused_checksum_state = False
         logger.info(
             "Triton fused checksum raised (%s); using the eager formulation",
             exc,
@@ -82,20 +74,6 @@ def _fused_checksum(flat: torch.Tensor) -> str | None:
         return None
     if digest is None:
         return None
-    if _fused_checksum_state is None:
-        if _eager_checksum_flat(flat) == digest:
-            _fused_checksum_state = True
-            logger.info(
-                "Triton fused checksum validated against the eager digest; "
-                "subsequent checksums use the fused kernel"
-            )
-        else:
-            _fused_checksum_state = False
-            logger.warning(
-                "Triton fused checksum digest mismatched the eager digest; "
-                "disabling the fused path for this process"
-            )
-            return None
     return format(digest, "08x")
 
 
@@ -103,11 +81,11 @@ def warm_fused_checksum(device) -> bool:
     """Trigger (and validate) the triton checksum kernel on a tiny tensor.
 
     A cold triton compile costs ~1-2s of CPU time; calling this from a
-    background thread at the start of a load lets the compile and the
-    first-call eager validation (instant on 16 bytes) happen while the
-    loader is busy with dummy-weight post-processing, instead of landing
-    inside the transfer's verify step. Also a no-op when triton or the
-    device is unavailable. Returns whether the fused path is usable.
+    background thread at the start of a load lets the compile happen
+    while the loader is busy with dummy-weight post-processing, instead
+    of landing inside the transfer's verify step. Also a no-op when
+    triton or the device is unavailable. Returns whether the fused path
+    is usable.
     """
     try:
         import time as _time
@@ -134,8 +112,8 @@ def safe_checksum(tensor: torch.Tensor) -> str:
     different fingerprints — a plain byte sum collides on both.
 
     CUDA tensors use a Triton fused kernel (bit-identical to the eager
-    formula, validated against it on the first call); CPU tensors and any
-    triton failure fall back to the eager formulation.
+    formula, enforced by tests); CPU tensors and any triton failure fall
+    back to the eager formulation.
     """
     try:
         t = tensor.detach().contiguous()
