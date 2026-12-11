@@ -34,6 +34,7 @@ from ._nixl import load_nixl_api
 from .tensor_utils import (
     invalidate_tensor_checksum_cache,
     safe_checksum,
+    safe_checksum_memoized,
 )
 from .accelerators import (
     AcceleratorBackend,
@@ -983,7 +984,10 @@ class NixlTransferManager:
             if local is None or local.numel() == 0:
                 continue
             verified_bytes += local.numel() * local.element_size()
-            if safe_checksum(local) != digest:
+            # Memoized: this both verifies and populates the digest cache
+            # the publish pass reuses seconds later (safe_checksum_memoized),
+            # turning the publish-side checksum into dict lookups.
+            if safe_checksum_memoized(local) != digest:
                 mismatches.append(name)
         if mismatches:
             transfer_metrics.record_nixl_receive("rejected")
