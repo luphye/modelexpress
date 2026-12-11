@@ -110,9 +110,19 @@ def warm_fused_checksum(device) -> bool:
     device is unavailable. Returns whether the fused path is usable.
     """
     try:
+        import time as _time
+
+        start = _time.perf_counter()
         t = torch.zeros(16, dtype=torch.uint8, device=device)
-        return _fused_checksum(t) is not None
-    except Exception:
+        usable = _fused_checksum(t) is not None
+        logger.info(
+            "[TIMING] checksum kernel warmup: %.2fs (fused path usable=%s)",
+            _time.perf_counter() - start,
+            usable,
+        )
+        return usable
+    except Exception as exc:
+        logger.info("checksum kernel warmup failed: %s", exc)
         return False
 
 
