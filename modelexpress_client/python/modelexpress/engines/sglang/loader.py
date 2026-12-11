@@ -26,6 +26,7 @@ from ...load_strategy import (
 from ...load_strategy.base import clear_exception_tracebacks
 from ...load_strategy.context import LoadResult
 from ...metadata.payload import tensor_source_metadata, worker_tensor_descriptors
+from ...tensor_utils import warm_fused_checksum
 from ...metadata.publish import _heartbeat_threads
 from ...metadata.publisher import PublisherThread
 from ...metrics import enable_metrics
@@ -283,6 +284,19 @@ class MxModelLoader:
             ctx.global_rank,
             time.perf_counter() - ctx_build_start,
         )
+        # Warm the triton fused checksum kernel off the critical path: the
+        # cold compile (~1-2s, CPU-side ptxas) and the first-call eager
+        # validation overlap the dummy-weight post-processing and target
+        # prepare below, instead of landing inside the transfer's verify
+        # step. Daemon: a failure inside is swallowed by the warm helper.
+        warm_device = torch.device(
+            "cuda", getattr(ctx, "device_id", 0) or 0
+        )
+        threading.Thread(
+            target=warm_fused_checksum,
+            args=(warm_device,),
+            daemon=True,
+        ).start()
         is_draft = is_sglang_draft_model(model_config)
         ctx.p2p_role = "draft" if is_draft else "main"
         # SGLang always hands in an initialized model, so "model is not None"

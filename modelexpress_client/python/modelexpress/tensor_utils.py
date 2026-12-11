@@ -99,6 +99,23 @@ def _fused_checksum(flat: torch.Tensor) -> str | None:
     return format(digest, "08x")
 
 
+def warm_fused_checksum(device) -> bool:
+    """Trigger (and validate) the triton checksum kernel on a tiny tensor.
+
+    A cold triton compile costs ~1-2s of CPU time; calling this from a
+    background thread at the start of a load lets the compile and the
+    first-call eager validation (instant on 16 bytes) happen while the
+    loader is busy with dummy-weight post-processing, instead of landing
+    inside the transfer's verify step. Also a no-op when triton or the
+    device is unavailable. Returns whether the fused path is usable.
+    """
+    try:
+        t = torch.zeros(16, dtype=torch.uint8, device=device)
+        return _fused_checksum(t) is not None
+    except Exception:
+        return False
+
+
 def safe_checksum(tensor: torch.Tensor) -> str:
     """Compute a fast fingerprint of tensor contents, staying on GPU when possible.
 

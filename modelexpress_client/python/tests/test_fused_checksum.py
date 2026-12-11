@@ -17,6 +17,7 @@ from modelexpress.tensor_utils import (
     _eager_checksum_flat,
     _fused_checksum,
     safe_checksum,
+    warm_fused_checksum,
 )
 
 
@@ -49,6 +50,13 @@ def test_high_byte_values_match_eager_reference():
     assert safe_checksum(t) == _digest_of(t)
     t2 = torch.tensor([0, 127, 128, 255, 1, 254], dtype=torch.uint8)
     assert safe_checksum(t2) == _digest_of(t2)
+
+
+def test_warm_helper_is_safe_on_cpu():
+    # No CUDA locally: the warm helper must return False (fused unusable)
+    # without raising and without corrupting the fused state.
+    assert warm_fused_checksum("cpu") is False
+    assert tensor_utils._fused_checksum_state is None
 
 
 def test_fused_disabled_state_short_circuits(monkeypatch):
