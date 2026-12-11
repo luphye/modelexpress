@@ -128,12 +128,22 @@ class SglangAdapter(EngineAdapter):
         # This adds _mx_* names to the manifest, so source and target must run
         # the same ModelExpress version; mixing old and new manifests fails
         # tensor matching.
+        adopt_start = time.perf_counter()
         adopt_hidden_tensors(
             result.model,
             self.accelerator_backend,
             exclude=self._exclude_hidden_tensor_object,
         )
+        adopt_time = time.perf_counter() - adopt_start
+        collect_start = time.perf_counter()
         tensors = collect_module_tensors(result.model, self.accelerator_backend)
+        logger.info(
+            "[TIMING] discover breakdown: adopt_hidden_tensors=%.3fs, "
+            "collect_module_tensors=%.3fs (%d tensors)",
+            adopt_time,
+            time.perf_counter() - collect_start,
+            len(tensors),
+        )
         if is_sglang_draft_model(self.model_config):
             selector = draft_weight_adapter_for(
                 type(result.model).__name__, role="draft", model=result.model
