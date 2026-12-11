@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import gc
 import logging
+import time
 import uuid
 from importlib.metadata import version as pkg_version
 from typing import TYPE_CHECKING, Iterator
@@ -154,9 +155,20 @@ class SglangAdapter(EngineAdapter):
         return True
 
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
+        post_start = time.perf_counter()
         with capture_tensor_attrs(self.accelerator_backend):
             result = self._post_load_weights(result)
-            return self._process_weights_after_loading(result)
+            post_time = time.perf_counter() - post_start
+            proc_start = time.perf_counter()
+            result = self._process_weights_after_loading(result)
+            proc_time = time.perf_counter() - proc_start
+        logger.info(
+            "[TIMING] before_rdma_receive: post_load_weights=%.3fs, "
+            "process_weights_after_loading(dummy)=%.3fs",
+            post_time,
+            proc_time,
+        )
+        return result
 
     def prepare_rdma_target_from_manifest(
         self, result: LoadResult, source_tensors: list[TensorDescriptor]

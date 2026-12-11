@@ -55,6 +55,44 @@ def safe_checksum(tensor: torch.Tensor) -> str:
         return f"err:{e}"
 
 
+# Memoized digests for publish-after-verify reuse. Keyed by
+# (device, data_ptr, nbytes, dtype); invalidated whenever an RDMA write
+# path rewrites local memory (see invalidate_tensor_checksum_cache).
+_CHECKSUM_MEMO: dict[tuple[str, int, int, str], str] = {}
+
+
+def invalidate_tensor_checksum_cache() -> None:
+    """Drop all memoized digests: local tensor memory contents changed.
+
+    Called by every NIXL path that writes into local memory (weight receive,
+    reshard read batches), so a later safe_checksum_memoized call can never
+    serve a digest computed over pre-write bytes.
+    """
+    _CHECKSUM_MEMO.clear()
+
+
+def safe_checksum_memoized(tensor: torch.Tensor) -> str:
+    """safe_checksum with a (device, data_ptr, size, dtype) memo.
+
+    The RDMA receive path verifies every tensor digest right after the
+    transfer, then the publish path recomputes the same digests seconds
+    later over unchanged memory. The memo turns the second full 100+ GB
+    checksum pass into dict lookups. Any path that rewrites tensor memory
+    must call invalidate_tensor_checksum_cache() first.
+    """
+    key = (
+        str(tensor.device),
+        tensor.data_ptr(),
+        tensor.numel() * tensor.element_size(),
+        str(tensor.dtype),
+    )
+    digest = _CHECKSUM_MEMO.get(key)
+    if digest is None:
+        digest = safe_checksum(tensor)
+        _CHECKSUM_MEMO[key] = digest
+    return digest
+
+
 @contextmanager
 def capture_tensor_attrs(accelerator_backend: AcceleratorBackend):
     """Intercept bare accelerator tensor assignments during post-load processing.

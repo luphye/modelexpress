@@ -18,7 +18,7 @@ from .publisher import PublisherThread
 from .payload import tensor_source_metadata
 from ..client import MxClient
 from .. import p2p_pb2
-from ..tensor_utils import safe_checksum
+from ..tensor_utils import safe_checksum_memoized
 
 if TYPE_CHECKING:
     from ..nixl_transfer import NixlTransferManager
@@ -66,8 +66,9 @@ def build_tensor_protos(
     With MX_PUBLISH_CHECKSUM (default on), non-empty tensors also carry a
     ``safe_checksum`` fingerprint of their registered bytes.
     """
-    del global_rank  # unused, kept for caller-symmetry with publish_metadata_and_ready
     protos = []
+    checksum_bytes = 0
+    build_start = time.perf_counter()
     for name, t in tensors.items():
         proto = p2p_pb2.TensorDescriptor(
             name=name,
@@ -78,9 +79,20 @@ def build_tensor_protos(
         )
         # Set only with a value: "" on a proto3 optional field would mark
         # presence, which a receiver reads as "published but empty".
+        # Memoized: after an RDMA receive, the verify pass already computed
+        # digests over these exact bytes; the publish pass reuses them
+        # instead of re-reading 100+ GB of weights.
         if envs.MX_PUBLISH_CHECKSUM and t.numel() > 0:
-            proto.checksum = safe_checksum(t)
+            proto.checksum = safe_checksum_memoized(t)
+            checksum_bytes += t.numel() * t.element_size()
         protos.append(proto)
+    if envs.MX_PUBLISH_CHECKSUM:
+        logger.info(
+            f"[Worker {global_rank}] [TIMING] build_tensor_protos: "
+            f"{time.perf_counter() - build_start:.3f}s "
+            f"(checksums over {len(protos)} tensors, "
+            f"{checksum_bytes / 1e9:.2f} GB)"
+        )
     return protos
 
 
@@ -106,6 +118,7 @@ def publish_metadata_and_ready(
 
     tensor_protos = build_tensor_protos(tensors, device_id, worker_rank)
 
+    topo_start = time.perf_counter()
     # This node's RDMA-fabric location, published once so the topology_aware
     # selector can rank sources by locality. Empty when unconfigured. With a
     # transfer domain configured, wait for it: a source published without it
@@ -115,6 +128,10 @@ def publish_metadata_and_ready(
     transfer_domain = (envs.MX_P2P_TOPOLOGY_DOMAIN or "").strip()
     node_topology = (
         wait_for_domain(transfer_domain) if transfer_domain else local_topology()
+    )
+    logger.info(
+        f"[Worker {worker_rank}] [TIMING] topology_resolve: "
+        f"{time.perf_counter() - topo_start:.3f}s"
     )
 
     if _is_p2p_metadata_enabled(mx_client):
@@ -145,7 +162,12 @@ def publish_metadata_and_ready(
             accelerator=accelerator,
             worker_id=worker_id,
         )
+        grpc_start_time = time.perf_counter()
         actual_port = grpc_server.start()
+        logger.info(
+            f"[Worker {worker_rank}] [TIMING] worker_grpc_server_start: "
+            f"{time.perf_counter() - grpc_start_time:.3f}s (port={actual_port})"
+        )
         _worker_servers[device_id] = grpc_server
         _central_manifests.pop(device_id, None)
 

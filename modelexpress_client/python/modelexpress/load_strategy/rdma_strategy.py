@@ -711,8 +711,18 @@ class RdmaStrategy(LoadStrategy):
             with selection_metrics.time_source_attempt_phase(policy, "prepare"):
                 # A reload target is already prepared; see prepare().
                 if not ctx.is_reload:
+                    prep_start = time.perf_counter()
                     result = ctx.adapter.prepare_rdma_target(result)
+                    prepare_time = time.perf_counter() - prep_start
+                    before_start = time.perf_counter()
                     result = ctx.adapter.before_rdma_receive(result)
+                    before_time = time.perf_counter() - before_start
+                    logger.info(
+                        f"[Worker {ctx.global_rank}] [TIMING] target_prepare: "
+                        f"prepare_rdma_target={prepare_time:.3f}s, "
+                        f"before_rdma_receive(post_load+process_weights)="
+                        f"{before_time:.3f}s"
+                    )
             self._receive_from_peer(
                 result,
                 ctx,
@@ -803,7 +813,14 @@ class RdmaStrategy(LoadStrategy):
                         replace(t, name=t.name.removeprefix(ctx.draft_tensor_namespace))
                         for t in source_tensors
                     ]
+                manifest_prep_start = time.perf_counter()
                 ctx.adapter.prepare_rdma_target_from_manifest(result, adapter_tensors)
+                logger.info(
+                    f"[Worker {ctx.global_rank}] [TIMING] "
+                    f"prepare_rdma_target_from_manifest: "
+                    f"{time.perf_counter() - manifest_prep_start:.3f}s "
+                    f"({len(adapter_tensors)} tensors)"
+                )
             with selection_metrics.time_source_attempt_phase(policy, "register"):
                 register_tensors(result, ctx)
             if _is_draft_pass(ctx):

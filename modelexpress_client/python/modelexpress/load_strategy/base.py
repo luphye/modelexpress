@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import traceback
 import uuid
 from abc import ABC, abstractmethod
@@ -223,9 +224,14 @@ def _init_nixl_manager(
         device_id=device_id,
         listen_port=listen_port,
         accelerator_backend=accelerator_backend,
+        global_rank=global_rank,
     )
+    init_start = time.perf_counter()
     manager.initialize()
-    logger.debug(f"[Worker {global_rank}] NIXL manager initialized")
+    logger.info(
+        f"[Worker {global_rank}] [TIMING] nixl_manager_init: "
+        f"{time.perf_counter() - init_start:.3f}s (agent={agent_name})"
+    )
     return manager
 
 
@@ -333,7 +339,13 @@ def register_tensors(
                     f"memory (first: {host_params[0]})"
                 )
 
+            discover_start = time.perf_counter()
             ctx.tensors = ctx.adapter.discover_tensors(result)
+            logger.info(
+                f"[Worker {ctx.global_rank}] [TIMING] discover_tensors: "
+                f"{time.perf_counter() - discover_start:.3f}s "
+                f"({len(ctx.tensors)} tensors)"
+            )
             if ctx.p2p_role == "draft":
                 ctx.tensors = {
                     ctx.draft_tensor_namespace + name: tensor

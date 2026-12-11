@@ -31,7 +31,10 @@ from . import envs
 from . import ucx_utils
 from .metrics import metrics as transfer_metrics
 from ._nixl import load_nixl_api
-from .tensor_utils import safe_checksum
+from .tensor_utils import (
+    invalidate_tensor_checksum_cache,
+    safe_checksum,
+)
 from .accelerators import (
     AcceleratorBackend,
     CudaAcceleratorBackend,
@@ -184,10 +187,12 @@ class NixlTransferManager:
         device_id: int,
         listen_port: int | None = None,
         accelerator_backend: AcceleratorBackend | None = None,
+        global_rank: int | None = None,
     ):
         self._agent_name = agent_name
         self._device_id = device_id
         self._listen_port = listen_port
+        self._global_rank = global_rank
         self._accelerator_backend = accelerator_backend or CudaAcceleratorBackend()
 
         self._backend = _resolve_nixl_backend()
@@ -251,6 +256,18 @@ class NixlTransferManager:
     def tensor_descriptors(self) -> list[TensorDescriptor]:
         """Get tensor descriptors for registered tensors."""
         return self._tensor_descriptors
+
+    def _rank_tag(self) -> str:
+        """Log prefix identifying which rank owns this manager.
+
+        The manager is the only object that logs from inside the transfer
+        engine without a LoadContext in scope, so it carries its own tag;
+        every [TIMING] line it emits is attributable to a rank in a merged
+        multi-rank log.
+        """
+        if self._global_rank is not None:
+            return f"[Worker {self._global_rank}]"
+        return f"[agent {self._agent_name}]"
 
     def initialize(self) -> None:
         """Initialize the NIXL agent.
@@ -322,6 +339,7 @@ class NixlTransferManager:
                 "invalidation)"
             )
 
+        agent_init_start = time.perf_counter()
         try:
             if self._listen_port is not None and nixl_agent_config:
                 config = nixl_agent_config(
@@ -336,9 +354,11 @@ class NixlTransferManager:
                 config = None
             self._agent = NixlAgent(self._agent_name, config)
             self._register_atexit()
+            agent_init_time = time.perf_counter() - agent_init_start
             logger.info(
-                f"NIXL agent '{self._agent_name}' created on device "
-                f"{self._device_id} (backend={self._backend})"
+                f"{self._rank_tag()} NIXL agent '{self._agent_name}' created on "
+                f"device {self._device_id} (backend={self._backend}) "
+                f"in {agent_init_time:.3f}s"
             )
         finally:
             if saved_ucx_tls is not None:
@@ -545,13 +565,14 @@ class NixlTransferManager:
         total_bytes = sum(d.size for d in tensor_descriptors)
 
         logger.info(
-            f"[TIMING] register_tensors: {total_time:.3f}s total "
+            f"{self._rank_tag()} [TIMING] register_tensors: {total_time:.3f}s total "
             f"(alloc_discovery={alloc_discovery_time:.3f}s, "
             f"nixl_register={nixl_reg_time:.3f}s [{reg_count} regions], "
             f"get_metadata={metadata_time:.3f}s [{len(self._metadata)} bytes])"
         )
         logger.info(
-            f"Registered {reg_count} regions from {len(tensor_descriptors)} tensors "
+            f"{self._rank_tag()} Registered {reg_count} regions from "
+            f"{len(tensor_descriptors)} tensors "
             f"({reduction:.1f}% reduction), {total_bytes / 1e9:.2f} GB total"
         )
 
@@ -951,16 +972,19 @@ class NixlTransferManager:
         expected = {t.name: t.checksum for t in source_tensors if t.checksum}
         if not expected:
             logger.warning(
-                "MX_VERIFY_CHECKSUM on but source published no digests; skipping"
+                "%s MX_VERIFY_CHECKSUM on but source published no digests; skipping",
+                self._rank_tag(),
             )
             return
-        mismatches = [
-            name
-            for name, digest in expected.items()
-            if (local := local_tensors.get(name)) is not None
-            and local.numel() > 0
-            and safe_checksum(local) != digest
-        ]
+        verified_bytes = 0
+        mismatches = []
+        for name, digest in expected.items():
+            local = local_tensors.get(name)
+            if local is None or local.numel() == 0:
+                continue
+            verified_bytes += local.numel() * local.element_size()
+            if safe_checksum(local) != digest:
+                mismatches.append(name)
         if mismatches:
             transfer_metrics.record_nixl_receive("rejected")
             raise ManifestMismatchError(
@@ -969,7 +993,13 @@ class NixlTransferManager:
                 f"The RDMA transfer completed but the installed bytes differ "
                 f"from what the source published"
             )
-        logger.info("Verified %d tensors against source checksums", len(expected))
+        logger.info(
+            "%s Verified %d tensors against source checksums "
+            "(recomputed over %.2f GB of received bytes)",
+            self._rank_tag(),
+            len(expected),
+            verified_bytes / 1e9,
+        )
 
     def _wait_for_xfers(
         self,
@@ -1084,11 +1114,13 @@ class NixlTransferManager:
             raise RuntimeError("NIXL agent not initialized")
 
         metadata_ip = _resolve_metadata_host(ip, port)
+        submit_start = time.perf_counter()
         logger.info(
-            "Fetching remote metadata from %s at %s:%s (host=%s)",
-            remote_agent_name, metadata_ip, port, ip,
+            "%s Fetching remote metadata from %s at %s:%s (host=%s)",
+            self._rank_tag(), remote_agent_name, metadata_ip, port, ip,
         )
         self._agent.fetch_remote_metadata(remote_agent_name, metadata_ip, port)
+        submit_time = time.perf_counter() - submit_start
 
         start = time.perf_counter()
         while True:
@@ -1099,8 +1131,8 @@ class NixlTransferManager:
                 )
             if self._agent.check_remote_metadata(remote_agent_name):
                 logger.info(
-                    f"Remote metadata loaded for {remote_agent_name} "
-                    f"({time.perf_counter() - start:.2f}s)"
+                    f"{self._rank_tag()} Remote metadata loaded for {remote_agent_name} "
+                    f"(submit={submit_time:.3f}s, wait={time.perf_counter() - start:.2f}s)"
                 )
                 self._remote_agents[remote_agent_name] = (metadata_ip, port)
                 return
@@ -1133,18 +1165,25 @@ class NixlTransferManager:
         """
         if self._agent is None:
             return False
+        remove_start = time.perf_counter()
         try:
             self._agent.remove_remote_agent(remote_agent_name)
         except Exception as exc:
             # NOT_FOUND is expected if the peer was already invalidated, e.g. it
             # sent us NIXLCOMM:INVL on its way out.
             logger.warning(
-                "Failed to remove remote NIXL agent %s: %s", remote_agent_name, exc
+                "%s Failed to remove remote NIXL agent %s: %s",
+                self._rank_tag(), remote_agent_name, exc
             )
             self._remote_agents.pop(remote_agent_name, None)
             return False
         self._remote_agents.pop(remote_agent_name, None)
-        logger.info("Disconnected remote NIXL agent %s", remote_agent_name)
+        logger.info(
+            "%s Disconnected remote NIXL agent %s in %.3fs",
+            self._rank_tag(),
+            remote_agent_name,
+            time.perf_counter() - remove_start,
+        )
         return True
 
     def disconnect_remote_agents(self) -> int:
@@ -1341,7 +1380,7 @@ class NixlTransferManager:
             return 0, matched_tensors, 0.0
 
         logger.info(
-            f"[TIMING] match_tensors: {match_time:.3f}s "
+            f"{self._rank_tag()} [TIMING] match_tensors: {match_time:.3f}s "
             f"({matched_tensors} tensors, {total_bytes / 1e9:.2f} GB)"
         )
 
@@ -1360,7 +1399,9 @@ class NixlTransferManager:
             backends=self._backends,
         )
         prep_time = time.perf_counter() - prep_start
-        logger.info(f"[TIMING] prep_xfer_dlist: {prep_time:.3f}s")
+        logger.info(
+            f"{self._rank_tag()} [TIMING] prep_xfer_dlist: {prep_time:.3f}s"
+        )
 
         indices = list(range(len(remote_descs)))
 
@@ -1373,6 +1414,7 @@ class NixlTransferManager:
             remote_indices=indices,
             backends=self._backends,
         )
+        wire_start = time.perf_counter()
         try:
             if on_transfer_start is not None:
                 on_transfer_start()
@@ -1380,21 +1422,37 @@ class NixlTransferManager:
             self._wait_for_xfer(handle, timeout_seconds, "Transfer")
         finally:
             self._agent.release_xfer_handle(handle)
+        wire_time = time.perf_counter() - wire_start
 
         # CRITICAL: Synchronize the device to ensure RDMA writes are visible.
         # GPUDirect RDMA writes bypass torch streams, so we must sync.
+        sync_start = time.perf_counter()
         self._accelerator_backend.synchronize(self._device_id)
+        sync_time = time.perf_counter() - sync_start
+        # The receive rewrote local memory: any memoized digests (see
+        # safe_checksum_memoized in tensor_utils) are now stale and must not
+        # be reused by the publish path.
+        invalidate_tensor_checksum_cache()
 
         # Default-on (MX_VERIFY_CHECKSUM=0 opts out): confirm the landed
         # bytes match what the source published, beyond transport completion.
+        verify_time = 0.0
         if envs.MX_VERIFY_CHECKSUM:
+            verify_start = time.perf_counter()
             self._verify_received_checksums(source_tensors, local_tensors)
+            verify_time = time.perf_counter() - verify_start
 
         duration = time.perf_counter() - start_time
+        wire_gbps = (total_bytes * 8) / (wire_time * 1e9) if wire_time > 0 else 0.0
         bandwidth_gbps = (total_bytes * 8) / (duration * 1e9) if duration > 0 else 0.0
-
         logger.info(
-            f"Transfer complete: {matched_tensors} tensors, "
+            f"{self._rank_tag()} [TIMING] rdma breakdown: wire={wire_time:.3f}s "
+            f"({total_bytes / 1e9:.2f} GB, {wire_gbps:.1f} Gbps), "
+            f"device_sync={sync_time:.3f}s, verify_checksum={verify_time:.3f}s, "
+            f"overhead(match+prep+submit)={duration - wire_time - sync_time - verify_time:.3f}s"
+        )
+        logger.info(
+            f"{self._rank_tag()} Transfer complete: {matched_tensors} tensors, "
             f"{total_bytes / 1e9:.2f} GB in {duration:.2f}s "
             f"({bandwidth_gbps:.1f} Gbps)"
         )
@@ -1570,6 +1628,8 @@ class NixlTransferManager:
                 self._release_xfer_handle(batch.handle)
 
         self._accelerator_backend.synchronize(self._device_id)
+        # These batches rewrote local memory: memoized digests are stale.
+        invalidate_tensor_checksum_cache()
         return (
             sum(p.total_bytes for p in batches),
             sum(p.num_ranges for p in batches),

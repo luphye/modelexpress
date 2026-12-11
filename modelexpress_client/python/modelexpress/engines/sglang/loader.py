@@ -272,10 +272,16 @@ class MxModelLoader:
         device_config: DeviceConfig,
     ) -> nn.Module:
         load_start = time.perf_counter()
+        ctx_build_start = time.perf_counter()
         ctx = build_sglang_load_context(
             self.load_config,
             model_config,
             device_config,
+        )
+        logger.info(
+            "[Worker %s] [TIMING] build_load_context: %.3fs",
+            ctx.global_rank,
+            time.perf_counter() - ctx_build_start,
         )
         is_draft = is_sglang_draft_model(model_config)
         ctx.p2p_role = "draft" if is_draft else "main"
@@ -403,14 +409,26 @@ class MxModelLoader:
         # hands it in, so there is no initialization inside this window to time.
         # The phases still partition the load; this load simply has three.
         if is_main:
+            phase_start = time.perf_counter()
             with selection_metrics.time_load_phase(
                 "sglang", ctx.identity.model_name, "artifact_install"
             ):
                 install_sglang_cache_artifacts(ctx)
+            logger.info(
+                "[Worker %s] [TIMING] load phase artifact_install: %.3fs",
+                ctx.global_rank,
+                time.perf_counter() - phase_start,
+            )
+        phase_start = time.perf_counter()
         with selection_metrics.time_load_phase(
             "sglang", ctx.identity.model_name, "chain"
         ):
             model = self._run_load_strategy_chain(model, ctx)
+        logger.info(
+            "[Worker %s] [TIMING] load phase chain (strategy load): %.3fs",
+            ctx.global_rank,
+            time.perf_counter() - phase_start,
+        )
 
         if not is_main:
             if ctx.p2p_enabled and ctx.nixl_manager is not None:
@@ -427,10 +445,16 @@ class MxModelLoader:
         else:
             _nixl_managers.pop(ctx.device_id, None)
 
+        phase_start = time.perf_counter()
         with selection_metrics.time_load_phase(
             "sglang", ctx.identity.model_name, "publish"
         ):
             schedule_sglang_cache_artifact_publish(ctx)
+        logger.info(
+            "[Worker %s] [TIMING] load phase publish: %.3fs",
+            ctx.global_rank,
+            time.perf_counter() - phase_start,
+        )
         return model
 
     def _load_model_via_transfer_engine(
