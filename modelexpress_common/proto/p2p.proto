@@ -369,6 +369,15 @@ message GetTensorManifestResponse {
   // Runtime generation of the process serving this manifest. New sources
   // always set it; absence identifies a legacy source during rolling upgrade.
   optional string worker_id = 7;
+
+  // Serialized hidden-tensor adoption map (JSON), produced by the source's
+  // tensor-discovery pass. A compatible target resolves each entry against
+  // its own object graph and registers the named buffers directly, skipping
+  // the full walk. Absence means an old writer (or a walk that found
+  // nothing): the target walks as before. Worker-to-worker only, like
+  // TensorDescriptor.checksum: a central server built before this field
+  // strips it, and the target falls back to the walk.
+  optional string hidden_tensor_map = 8;
 }
 
 message PrepareTensorReadRequest {

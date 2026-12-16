@@ -106,11 +106,16 @@ def publish_metadata_and_ready(
     worker_id: str,
     accelerator: str = "cuda",
     ready_fn: Callable[[], bool] | None = None,
+    hidden_tensor_map: str | None = None,
 ) -> None:
     """Prepare tensor metadata publication and start the publisher thread.
 
     When ``ready_fn`` is provided, metadata remains undiscoverable until the
     engine has completed initialization and the callback returns ``True``.
+
+    ``hidden_tensor_map`` (optional) is the serialized hidden-tensor adoption
+    map recorded by this worker's discovery pass; it rides the worker's tensor
+    manifest so compatible targets can skip their own walk.
     """
     logger.info(
         f"[Worker {worker_rank}] Preparing {len(tensors)} tensors for model '{identity.model_name}'"
@@ -161,6 +166,7 @@ def publish_metadata_and_ready(
             worker_rank=worker_rank,
             accelerator=accelerator,
             worker_id=worker_id,
+            hidden_tensor_map=hidden_tensor_map or "",
         )
         grpc_start_time = time.perf_counter()
         actual_port = grpc_server.start()

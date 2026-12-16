@@ -23,7 +23,7 @@ from ...accelerators import accelerator_backend_for
 from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.client_factory import create_metadata_client
 from ...rank_utils import get_global_rank
-from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
+from ...tensor_utils import adopt_hidden_tensors_cached, capture_tensor_attrs, collect_module_tensors
 from .host_quantization import refresh_host_quantization_state
 from .source_identity import build_source_identity
 
@@ -374,7 +374,12 @@ class VllmAdapter(EngineAdapter):
             and cls.__name__ == "KimiK3LatentMoETailOp"
         )
 
-    def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
+    def discover_tensors(
+        self,
+        result: LoadResult,
+        *,
+        hidden_tensor_map: str | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Collect transferable tensors while preserving process-local state."""
         if result.model is None:
             raise RuntimeError("vLLM tensor discovery requires result.model")
@@ -384,10 +389,11 @@ class VllmAdapter(EngineAdapter):
         def exclude(obj: object) -> bool:
             return id(obj) in local_ids or self._exclude_hidden_tensor_object(obj)
 
-        adopt_hidden_tensors(
+        _, self._hidden_tensor_map_json = adopt_hidden_tensors_cached(
             result.model,
             self.accelerator_backend,
             exclude=exclude,
+            hidden_tensor_map=hidden_tensor_map,
         )
         tensors = collect_module_tensors(
             result.model,

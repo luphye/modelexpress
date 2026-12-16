@@ -1537,8 +1537,8 @@ class TestTargetSharedDraftPrefixes:
             model, config
         )
         monkeypatch.setattr(
-            "modelexpress.engines.vllm.adapter.adopt_hidden_tensors",
-            lambda *_args, **_kwargs: None,
+            "modelexpress.engines.vllm.adapter.adopt_hidden_tensors_cached",
+            lambda *_args, **_kwargs: (0, None),
         )
         monkeypatch.setattr(
             "modelexpress.engines.vllm.adapter.collect_module_tensors",

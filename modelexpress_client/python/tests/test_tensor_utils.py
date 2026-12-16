@@ -5,6 +5,8 @@
 
 import types
 
+import pytest
+
 import torch
 import torch.nn as nn
 
@@ -209,6 +211,159 @@ class TestAdoptHiddenTensors:
         # The collision forced a numeric suffix onto the second buffer.
         buf_names = {name for name, _ in module.named_buffers()}
         assert any(name.endswith("_0") for name in buf_names)
+
+
+class ModuleWithTupleKeyedCache(nn.Module):
+    """Mirrors Mxfp4MoEMethod._cache_permute_indices: dict keyed by shape tuples."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(4, 4))
+        self._cache_permute_indices = {
+            (128, 512): torch.arange(8),
+            (64, 512): torch.arange(8),
+        }
+
+
+class ModuleWithDtypeKeyedCache(nn.Module):
+    """Mirrors get_cw-style caches keyed by torch dtype (the shape that made
+    json.dumps raise 'Object of type dtype is not JSON serializable')."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(4, 4))
+        self._cw = {
+            torch.bfloat16: torch.randn(4),
+            torch.float32: torch.arange(8),
+        }
+
+
+class TestAdoptHiddenTensorMap:
+    """Recording adoption entries and replaying them on an identical graph."""
+
+    def _walk(self, model, backend):
+        record: list = []
+        count = adopt_hidden_tensors(model, backend, record=record)
+        return count, record
+
+    def test_recorded_entries_replay_identically(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        source = ModuleWithTupleKeyedCache()
+        count, record = self._walk(source, backend)
+        assert count == 2
+        assert len(record) == 2
+
+        # A fresh identical graph adopts the same buffers under the same
+        # names, without the walk.
+        target = ModuleWithTupleKeyedCache()
+        replayed = tensor_utils.adopt_hidden_tensors_from_map(target, record, backend)
+        assert replayed == 2
+        source_bufs = dict(source.named_buffers())
+        target_bufs = dict(target.named_buffers())
+        assert set(source_bufs) == set(target_bufs)
+        for name, buf in source_bufs.items():
+            assert target_bufs[name].shape == buf.shape
+            assert target_bufs[name].dtype == buf.dtype
+
+    def test_replay_covers_dicts_lists_and_attrs(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        source = ModuleWithNested()
+        count, record = self._walk(source, backend)
+        assert count == 3
+
+        target = ModuleWithNested()
+        assert tensor_utils.adopt_hidden_tensors_from_map(target, record, backend) == 3
+        assert (
+            {name for name, _ in source.named_buffers()}
+            == {name for name, _ in target.named_buffers()}
+        )
+
+    def test_replay_is_atomic_on_missing_attribute(
+        self, mock_accelerator_backend_cls
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        source = ModuleWithTupleKeyedCache()
+        _, record = self._walk(source, backend)
+
+        target = ModuleWithTupleKeyedCache()
+        del target._cache_permute_indices[(64, 512)]  # diverge the graph
+        with pytest.raises(tensor_utils.HiddenTensorReplayError):
+            tensor_utils.adopt_hidden_tensors_from_map(target, record, backend)
+        # Nothing was registered on the failed pass.
+        assert not any(
+            name.startswith("_mx_") for name, _ in target.named_buffers()
+        )
+
+    def test_replay_rejects_shape_drift(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        source = ModuleWithTupleKeyedCache()
+        _, record = self._walk(source, backend)
+        record[0]["shape"] = [999]
+
+        target = ModuleWithTupleKeyedCache()
+        with pytest.raises(tensor_utils.HiddenTensorReplayError, match="shape"):
+            tensor_utils.adopt_hidden_tensors_from_map(target, record, backend)
+
+    def test_cached_adoption_round_trips_through_json(
+        self, mock_accelerator_backend_cls
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        source = ModuleWithTupleKeyedCache()
+        _, map_json = tensor_utils.adopt_hidden_tensors_cached(
+            source, backend
+        )
+        assert map_json is not None
+
+        # Replay the parsed entries directly on a fresh identical graph: no
+        # cached-wrapper fallback to hide behind, so this pins the actual
+        # JSON round trip (tuple keys must resolve, not silently fall back).
+        target = ModuleWithTupleKeyedCache()
+        entries = tensor_utils.parse_hidden_tensor_map(map_json)
+        assert (
+            tensor_utils.adopt_hidden_tensors_from_map(target, entries, backend)
+            == 2
+        )
+        assert (
+            {name for name, _ in source.named_buffers()}
+            == {name for name, _ in target.named_buffers()}
+        )
+
+    def test_dtype_keyed_cache_serializes_and_replays(
+        self, mock_accelerator_backend_cls
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        source = ModuleWithDtypeKeyedCache()
+        # This exact shape used to raise "Object of type dtype is not JSON
+        # serializable" out of the discovery pass and cost the worker its
+        # P2P serving.
+        _, map_json = tensor_utils.adopt_hidden_tensors_cached(
+            source, backend
+        )
+        assert map_json is not None
+        assert "torch.bfloat16" in map_json
+
+        target = ModuleWithDtypeKeyedCache()
+        entries = tensor_utils.parse_hidden_tensor_map(map_json)
+        assert (
+            tensor_utils.adopt_hidden_tensors_from_map(target, entries, backend)
+            == 2
+        )
+        assert (
+            {name for name, _ in source.named_buffers()}
+            == {name for name, _ in target.named_buffers()}
+        )
+
+    def test_cached_adoption_falls_back_on_invalid_map(
+        self, mock_accelerator_backend_cls
+    ):
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+        target = ModuleWithTupleKeyedCache()
+        count, map_json = tensor_utils.adopt_hidden_tensors_cached(
+            target, backend, hidden_tensor_map="{not json"
+        )
+        # Fell back to the walk and recorded a fresh map.
+        assert count == 2
+        assert map_json is not None and "{not json" not in map_json
 
 
 # ---------------------------------------------------------------------------

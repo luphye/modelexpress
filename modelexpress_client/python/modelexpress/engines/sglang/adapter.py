@@ -21,7 +21,7 @@ from ...adapter import EngineAdapter
 from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.client_factory import create_metadata_client
 from ...tensor_utils import (
-    adopt_hidden_tensors,
+    adopt_hidden_tensors_cached,
     capture_tensor_attrs,
     collect_module_tensors,
 )
@@ -30,6 +30,30 @@ from .readiness import sglang_server_readiness
 from .runtime_state import finalize_runtime_state, prepare_runtime_tensors
 
 logger = logging.getLogger("modelexpress.engines.sglang.adapter")
+
+
+def _layout_only_post_load_ctx():
+    """sglang's layout-only post-load mode, when the installed build has it.
+
+    Tells the model's post_load_weights that derived tensors (w_kc/w_vc
+    style) are byte-overwritten by the RDMA transfer right after this hook,
+    so they may be allocated empty instead of being computed from dummy
+    weights. sglang builds without the helper run the full pass unchanged.
+    """
+    try:
+        from contextlib import nullcontext
+
+        try:
+            from sglang.srt.models.deepseek_common.post_load_layout import (
+                layout_only_post_load,
+            )
+        except ImportError:
+            return nullcontext()
+        return layout_only_post_load()
+    except Exception:
+        from contextlib import nullcontext
+
+        return nullcontext()
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -111,7 +135,12 @@ class SglangAdapter(EngineAdapter):
             )
         )
 
-    def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
+    def discover_tensors(
+        self,
+        result: LoadResult,
+        *,
+        hidden_tensor_map: str | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Collect transferable tensors while preserving process-local state."""
         if result.model is None:
             raise RuntimeError("SGLang tensor discovery requires result.model")
@@ -129,10 +158,11 @@ class SglangAdapter(EngineAdapter):
         # the same ModelExpress version; mixing old and new manifests fails
         # tensor matching.
         adopt_start = time.perf_counter()
-        adopt_hidden_tensors(
+        _, self._hidden_tensor_map_json = adopt_hidden_tensors_cached(
             result.model,
             self.accelerator_backend,
             exclude=self._exclude_hidden_tensor_object,
+            hidden_tensor_map=hidden_tensor_map,
         )
         adopt_time = time.perf_counter() - adopt_start
         collect_start = time.perf_counter()
@@ -164,9 +194,20 @@ class SglangAdapter(EngineAdapter):
         """Require complete catalogs to keep quantization state consistent."""
         return True
 
+    def serialized_hidden_tensor_map(self) -> str | None:
+        """The map recorded (or replayed) by this adapter's last discover pass."""
+        return getattr(self, "_hidden_tensor_map_json", None)
+
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
         post_start = time.perf_counter()
-        with capture_tensor_attrs(self.accelerator_backend):
+        with (
+            capture_tensor_attrs(self.accelerator_backend),
+            # Derived tensors created below are byte-transferred from the
+            # source immediately after this hook: sglang builds that
+            # understand the flag allocate them empty instead of computing
+            # them from dummy weights (see _layout_only_post_load_ctx).
+            _layout_only_post_load_ctx(),
+        ):
             result = self._post_load_weights(result)
             post_time = time.perf_counter() - post_start
             proc_start = time.perf_counter()

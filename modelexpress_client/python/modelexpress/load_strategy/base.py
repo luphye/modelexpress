@@ -340,7 +340,19 @@ def register_tensors(
                 )
 
             discover_start = time.perf_counter()
-            ctx.tensors = ctx.adapter.discover_tensors(result)
+            # The source worker's hidden-tensor adoption map, when its manifest
+            # carried one; engines that can replay it skip the object-graph
+            # walk inside discover_tensors. Main loads only: a draft's
+            # manifest map describes the main model's graph. getattr: context
+            # doubles built before the field may lack it.
+            hidden_tensor_map = (
+                getattr(ctx, "source_hidden_tensor_map", None)
+                if ctx.p2p_role != "draft"
+                else None
+            )
+            ctx.tensors = ctx.adapter.discover_tensors(
+                result, hidden_tensor_map=hidden_tensor_map
+            )
             logger.info(
                 f"[Worker {ctx.global_rank}] [TIMING] discover_tensors: "
                 f"{time.perf_counter() - discover_start:.3f}s "
@@ -480,11 +492,20 @@ def publish_metadata(ctx: LoadContext) -> None:
             ctx.draft_published = True
         return
     try:
+        adapter = ctx.adapter
+        hidden_tensor_map = (
+            adapter.serialized_hidden_tensor_map()
+            if adapter is not None and hasattr(
+                adapter, "serialized_hidden_tensor_map"
+            )
+            else None
+        )
         publish_metadata_and_ready(
             ctx.mx_client, ctx.nixl_manager, ctx.tensors,
             ctx.worker_rank, ctx.device_id, ctx.identity, ctx.worker_id,
             accelerator=ctx.accelerator_backend.name,
             ready_fn=ctx.source_ready_fn,
+            hidden_tensor_map=hidden_tensor_map,
         )
     except Exception as e:
         logger.warning(

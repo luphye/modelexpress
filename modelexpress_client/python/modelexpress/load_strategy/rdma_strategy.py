@@ -643,11 +643,16 @@ class RdmaStrategy(LoadStrategy):
         from ..metadata.worker_server import fetch_tensor_manifest
 
         manifest_start = time.perf_counter()
-        tensor_protos, manifest_bytes = fetch_tensor_manifest(
+        tensor_protos, manifest_bytes, hidden_tensor_map = fetch_tensor_manifest(
             endpoint=source_worker.worker_grpc_endpoint,
             mx_source_id=mx_source_id,
             worker_id=worker_id,
         )
+        if hidden_tensor_map and ctx.p2p_role != "draft":
+            # The source's recorded hidden-tensor adoption map. discover_tensors
+            # replays it instead of walking the object graph; entries that fail
+            # to resolve fall back to the walk there.
+            ctx.source_hidden_tensor_map = hidden_tensor_map
         # Store the validated descriptors on the metadata object so the
         # transfer can reuse them without a second manifest RPC.
         source_worker.tensor_source.ClearField("tensors")
@@ -687,6 +692,11 @@ class RdmaStrategy(LoadStrategy):
             retry_backoff_seconds=retry_backoff,
         )
         manifest = tensor_read.manifest
+        # getattr: test doubles stand in for the proto with plain namespaces,
+        # and the proto default of the optional field is "" either way.
+        hidden_tensor_map = getattr(manifest, "hidden_tensor_map", "")
+        if hidden_tensor_map and ctx.p2p_role != "draft":
+            ctx.source_hidden_tensor_map = hidden_tensor_map
         return (
             tensor_read,
             manifest.tensors,

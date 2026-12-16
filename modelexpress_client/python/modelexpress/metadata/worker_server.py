@@ -128,6 +128,7 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
         artifact_manifests: Mapping[str, p2p_pb2.ArtifactManifest] | None = None,
         artifact_chunk_manager: Any | None = None,
         worker_id: str = "",
+        hidden_tensor_map: str = "",
     ):
         self._tensor_protos = tensor_protos
         self._mx_source_id = mx_source_id
@@ -136,6 +137,7 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
         self._worker_rank = worker_rank
         self._accelerator = accelerator
         self._worker_id = worker_id
+        self._hidden_tensor_map = hidden_tensor_map
         self._tensor_read_leases = _TensorReadLeases()
         self._tensor_read_lease_timeout = _tensor_read_lease_timeout_seconds()
         self._artifact_sources: dict[str, _ArtifactSource] = {}
@@ -258,6 +260,12 @@ class WorkerServiceServicer(p2p_pb2_grpc.WorkerServiceServicer):
         )
         if self._worker_id:
             response.worker_id = self._worker_id
+        if self._hidden_tensor_map:
+            # The recorded hidden-tensor adoption map, so a compatible target
+            # can skip its own object-graph walk. Worker-to-worker only: a
+            # central server built before this field strips it, and targets
+            # served through it fall back to the walk.
+            response.hidden_tensor_map = self._hidden_tensor_map
         return response
 
     def PrepareArtifactChunk(self, request, context):
@@ -503,6 +511,7 @@ class WorkerGrpcServer:
         artifact_chunk_manager: Any | None = None,
         max_workers: int = 4,
         worker_id: str = "",
+        hidden_tensor_map: str = "",
     ):
         if max_workers <= 0:
             raise ValueError("worker gRPC max_workers must be positive")
@@ -517,6 +526,7 @@ class WorkerGrpcServer:
         self._artifact_chunk_manager = artifact_chunk_manager
         self._max_workers = max_workers
         self._worker_id = worker_id
+        self._hidden_tensor_map = hidden_tensor_map
         self._server: grpc.Server | None = None
         self._servicer: WorkerServiceServicer | None = None
         self._port: int | None = None
@@ -583,6 +593,7 @@ class WorkerGrpcServer:
             artifact_manifests=self._artifact_manifests,
             artifact_chunk_manager=self._artifact_chunk_manager,
             worker_id=self._worker_id,
+            hidden_tensor_map=self._hidden_tensor_map,
         )
         p2p_pb2_grpc.add_WorkerServiceServicer_to_server(self._servicer, self._server)
 
@@ -755,12 +766,15 @@ def fetch_tensor_manifest(
     timeout: float = 5.0,
     *,
     worker_id: str = "",
-) -> tuple[list[p2p_pb2.TensorDescriptor], int]:
+) -> tuple[list[p2p_pb2.TensorDescriptor], int, str]:
     """Fetch tensor descriptors directly from a source worker's WorkerService.
 
-    Returns a `(tensors, response_bytes)` tuple. `response_bytes` is the
-    wire size of the protobuf response (`response.ByteSize()`); callers
-    use it to instrument manifest fetch timing.
+    Returns a `(tensors, response_bytes, hidden_tensor_map)` tuple.
+    `response_bytes` is the wire size of the protobuf response
+    (`response.ByteSize()`); callers use it to instrument manifest fetch
+    timing. `hidden_tensor_map` is the source's serialized hidden-tensor
+    adoption map, or "" when the source is an old writer that predates the
+    field (or its walk found nothing) — in that case the caller must walk.
     """
     channel = grpc.insecure_channel(endpoint)
     stub = p2p_pb2_grpc.WorkerServiceStub(channel)
@@ -784,7 +798,13 @@ def fetch_tensor_manifest(
         f"Fetched {len(response.tensors)} tensors from worker at {endpoint} "
         f"({response_bytes} bytes)"
     )
-    return list(response.tensors), response_bytes
+    return (
+        list(response.tensors),
+        response_bytes,
+        response.hidden_tensor_map
+        if response.HasField("hidden_tensor_map")
+        else "",
+    )
 
 
 @contextmanager

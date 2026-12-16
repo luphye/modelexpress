@@ -116,6 +116,12 @@ class LoadContext:
     source_ready_fn: Callable[[], bool] | None = None
     # Optional engine gate checked before artifact cache settling.
     artifact_ready_fn: Callable[[], bool] | None = None
+    # The source worker's serialized hidden-tensor adoption map, fetched with
+    # its tensor manifest. Main loads only: a draft pass shares the main
+    # model's map, whose entries resolve against the main model's graph, not
+    # the draft's, so the draft always walks its own (much smaller) graph.
+    # Empty/absent means the source predates the field: the target walks.
+    source_hidden_tensor_map: str | None = None
     nixl_manager: NixlTransferManager | None = None
     tensors: dict[str, torch.Tensor] = field(default_factory=dict)
     # When MX_VMM_ARENA=1, maybe_enter_vmm_arena populates this with the

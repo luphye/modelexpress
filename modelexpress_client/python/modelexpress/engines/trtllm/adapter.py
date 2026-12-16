@@ -176,7 +176,12 @@ class TrtllmAdapter(EngineAdapter):
     def requires_exact_tensor_catalog(self) -> bool:
         return True
 
-    def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
+    def discover_tensors(
+        self,
+        result: LoadResult,
+        *,
+        hidden_tensor_map: str | None = None,
+    ) -> dict[str, torch.Tensor]:
         if result.model is None:
             raise RuntimeError("TensorRT-LLM tensor discovery requires result.model")
 

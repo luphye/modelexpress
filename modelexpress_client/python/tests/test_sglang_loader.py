@@ -2154,7 +2154,8 @@ def test_sglang_draft_discovery_drops_target_shared_embed_and_head():
         _load_config(), _model_config(is_draft_model=True), _device_config()
     )
     with patch(
-        "modelexpress.engines.sglang.adapter.adopt_hidden_tensors"
+        "modelexpress.engines.sglang.adapter.adopt_hidden_tensors_cached",
+        return_value=(0, None),
     ), patch(
         "modelexpress.engines.sglang.adapter.collect_module_tensors",
         side_effect=lambda model, _backend: dict(model.named_parameters()),
@@ -2169,7 +2170,8 @@ def test_sglang_draft_discovery_drops_target_shared_embed_and_head():
 def test_sglang_target_discovery_keeps_embed_and_head():
     adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
     with patch(
-        "modelexpress.engines.sglang.adapter.adopt_hidden_tensors"
+        "modelexpress.engines.sglang.adapter.adopt_hidden_tensors_cached",
+        return_value=(0, None),
     ), patch(
         "modelexpress.engines.sglang.adapter.collect_module_tensors",
         side_effect=lambda model, _backend: dict(model.named_parameters()),

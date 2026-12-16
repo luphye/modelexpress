@@ -103,14 +103,35 @@ class EngineAdapter:
         ...
 
     @gated_capability
-    def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
+    def discover_tensors(
+        self,
+        result: LoadResult,
+        *,
+        hidden_tensor_map: str | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Return publishable tensors from the loaded engine model.
 
         Strategies call this after weights are ready. Implementations may run
         engine-specific tensor adoption or normalization before collecting the
         tensors, but should not change model weights.
+
+        ``hidden_tensor_map`` is the source's serialized hidden-tensor adoption
+        map, when the strategy fetched one from the manifest. Engines that can
+        replay it should skip their full object-graph walk and fall back to it
+        only when replay fails.
         """
         ...
+
+    def serialized_hidden_tensor_map(self) -> str | None:
+        """This adapter's recorded hidden-tensor adoption map, if any.
+
+        Engines whose discover_tensors walks an object graph store the
+        recorded entries as ``_hidden_tensor_map_json`` and return them here,
+        so the publication path can attach the map to the tensor manifest and
+        spare the next target the walk. None means this worker publishes no
+        map.
+        """
+        return getattr(self, "_hidden_tensor_map_json", None)
 
     @gated_capability
     def apply_weight_iter(

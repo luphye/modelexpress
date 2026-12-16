@@ -198,7 +198,7 @@ def test_worker_grpc_server_shares_port_for_tensor_and_artifact_sources(tmp_path
     )
 
     try:
-        tensors, _ = fetch_tensor_manifest(
+        tensors, _, _ = fetch_tensor_manifest(
             endpoint,
             "weight-source",
             timeout=1.0,
@@ -515,7 +515,7 @@ def test_fetch_tensor_manifest_accepts_legacy_source_without_worker_id():
     server, port = _start_server(LegacyServicer())
 
     try:
-        tensors, _ = fetch_tensor_manifest(
+        tensors, _, _ = fetch_tensor_manifest(
             f"127.0.0.1:{port}",
             "source-123",
             worker_id="selected-generation",
@@ -536,7 +536,7 @@ def test_new_server_accepts_legacy_request_without_worker_id():
     server, port = _start_server(servicer)
 
     try:
-        tensors, _ = fetch_tensor_manifest(
+        tensors, _, _ = fetch_tensor_manifest(
             f"127.0.0.1:{port}",
             "source-123",
             timeout=1.0,
