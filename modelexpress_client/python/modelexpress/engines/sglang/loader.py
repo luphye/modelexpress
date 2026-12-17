@@ -50,6 +50,7 @@ from .artifacts import (
     _sglang_health_ready,
     install_sglang_cache_artifacts,
     schedule_sglang_cache_artifact_publish,
+    sglang_source_ready_gate,
 )
 from .draft_weights import draft_tensor_namespace, draft_weight_adapter_for
 
@@ -375,9 +376,10 @@ class MxModelLoader:
             if self._strict_draft_publication:
                 main_gate = _DraftPublicationGate(grace_secs=None)
                 _draft_publication_gates[ctx.device_id] = main_gate
-                if envs.MX_ARTIFACT_READY_URL.strip():
+                health_gate = sglang_source_ready_gate(ctx)
+                if health_gate is not None:
                     ctx.source_ready_fn = (
-                        lambda: main_gate.is_open() and _sglang_health_ready(ctx)
+                        lambda: main_gate.is_open() and health_gate()
                     )
                 else:
                     ctx.source_ready_fn = main_gate.is_open
@@ -385,8 +387,12 @@ class MxModelLoader:
             self._draft_weight_adapter = draft_weight_adapter_for(
                 type(model).__name__, role="main", model=model
             )
-        if not is_draft and ctx.source_ready_fn is None and envs.MX_ARTIFACT_READY_URL.strip():
-            ctx.source_ready_fn = lambda: _sglang_health_ready(ctx)
+        if not is_draft and ctx.source_ready_fn is None:
+            # Hold weight-metadata advertisement until the engine serves
+            # /health (auto-discovered URL, no MX_ARTIFACT_READY_URL needed):
+            # publishing right after the weight load lets peers pull while
+            # CUDA graph capture still poisons cross-thread CUDA calls.
+            ctx.source_ready_fn = sglang_source_ready_gate(ctx)
         if not is_draft:
             self._ctx = ctx
 

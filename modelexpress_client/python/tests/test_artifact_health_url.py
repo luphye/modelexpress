@@ -118,3 +118,91 @@ def test_ipv6_head_is_bracketed():
 )
 def test_is_loopback(host, expected):
     assert al._is_loopback(host) is expected
+
+
+# ---------------------------------------------------------------------------
+# sglang_source_ready_gate: gating weight-metadata publication on health
+# ---------------------------------------------------------------------------
+
+
+class _FakeCtx:
+    def __init__(self, head_addr):
+        self.head_addr = head_addr
+
+
+def _gate_modules():
+    from modelexpress.engines.sglang import artifacts
+    from modelexpress.engines.sglang.readiness import SglangServerReadiness
+    return artifacts, SglangServerReadiness
+
+
+def _clear_ready_url(monkeypatch):
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+
+
+def test_source_gate_arms_via_discovery_without_env(monkeypatch):
+    """Dynamic ports need no MX_ARTIFACT_READY_URL: the gate resolves the
+    engine's own health URL from server_args (in-process discovery)."""
+    artifacts, readiness_cls = _gate_modules()
+    _clear_ready_url(monkeypatch)
+    monkeypatch.setattr(
+        artifacts,
+        "sglang_server_readiness",
+        lambda: readiness_cls("http://127.0.0.1:32123/health", local_dummy=False),
+    )
+    probe = []
+    monkeypatch.setattr(
+        artifacts._common_artifacts,
+        "artifact_health_ready",
+        lambda url, timeout_secs=1.0: probe.append(url) or False,
+    )
+    gate = artifacts.sglang_source_ready_gate(_FakeCtx("10.0.0.5"))
+    assert gate is not None
+    assert gate() is False
+    # The loopback discovery URL was rewritten onto the head address, port kept.
+    assert probe == ["http://10.0.0.5:32123/health"]
+
+
+def test_source_gate_follower_probes_head_not_local_dummy(monkeypatch):
+    """A non-head node's local listener is the always-200 dummy server; the
+    source gate must probe the head's real /health instead."""
+    artifacts, readiness_cls = _gate_modules()
+    _clear_ready_url(monkeypatch)
+    monkeypatch.setattr(
+        artifacts,
+        "sglang_server_readiness",
+        lambda: readiness_cls("http://127.0.0.1:30000/health", local_dummy=True),
+    )
+    probe = []
+    monkeypatch.setattr(
+        artifacts._common_artifacts,
+        "artifact_health_ready",
+        lambda url, timeout_secs=1.0: probe.append(url) or True,
+    )
+    gate = artifacts.sglang_source_ready_gate(_FakeCtx("10.0.0.9"))
+    assert gate is not None
+    assert gate() is True
+    assert probe == ["http://10.0.0.9:30000/health"]
+
+
+def test_source_gate_none_without_http_listener(monkeypatch):
+    """grpc_mode engines expose no HTTP listener: no gate, publish as before."""
+    artifacts, readiness_cls = _gate_modules()
+    _clear_ready_url(monkeypatch)
+    monkeypatch.setattr(
+        artifacts, "sglang_server_readiness", lambda: readiness_cls(None)
+    )
+    assert artifacts.sglang_source_ready_gate(_FakeCtx("10.0.0.5")) is None
+
+
+def test_source_gate_explicit_env_arms_without_discovery(monkeypatch):
+    """A configured MX_ARTIFACT_READY_URL arms the gate even when in-process
+    discovery is unavailable (the pre-existing override contract)."""
+    artifacts, readiness_cls = _gate_modules()
+    monkeypatch.setenv("MX_ARTIFACT_READY_URL", "http://10.1.2.3:7777/health")
+    monkeypatch.setattr(
+        artifacts, "sglang_server_readiness", lambda: readiness_cls(None)
+    )
+    gate = artifacts.sglang_source_ready_gate(_FakeCtx("10.0.0.5"))
+    assert gate is not None
+    assert gate() is False  # nothing listens on the configured URL

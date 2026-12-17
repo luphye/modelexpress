@@ -404,6 +404,40 @@ def _sglang_health_url(
     )
 
 
+def sglang_source_ready_gate(
+    ctx: LoadContext | None = None,
+    readiness: SglangServerReadiness | None = None,
+) -> Callable[[], bool] | None:
+    """Health gate for weight-metadata publication, or None if unavailable.
+
+    Advertising right after the weight load lets peers pull while CUDA
+    graph capture / autotune still poisons cross-thread CUDA calls in this
+    process (peers see NIXL_ERR_REMOTE_DISCONNECT). An explicit
+    MX_ARTIFACT_READY_URL arms the gate without discovery (the vLLM-style
+    override); otherwise the URL is auto-discovered from the engine's own
+    server_args, so dynamic ports need no configuration. None (publish
+    immediately, as before) covers engines without an HTTP listener,
+    e.g. grpc_mode.
+    """
+    if envs.MX_ARTIFACT_READY_URL.strip():
+        return lambda: _sglang_health_ready(ctx)
+    if readiness is None:
+        readiness = sglang_server_readiness()
+    if readiness.url is None:
+        return None
+    if readiness.local_dummy:
+        # Non-head nodes serve an always-200 dummy locally; the head's real
+        # /health is the readiness signal (loopback rewritten onto the
+        # engine's head address, same port).
+        url = _common_artifacts.resolve_health_url(
+            "", readiness.url, getattr(ctx, "head_addr", None)
+        )
+        return lambda: _common_artifacts.artifact_health_ready(
+            url, timeout_secs=5.0
+        )
+    return lambda: _sglang_health_ready(ctx, readiness)
+
+
 def _sglang_version() -> str:
     try:
         import sglang
